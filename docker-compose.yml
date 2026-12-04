@@ -1,0 +1,43 @@
+# Firmware upload gateway + sample upstream (device update station).
+#
+#   docker compose up --build
+#
+# Then upload through the gateway at http://localhost:8000/upload:
+#   python client/upload_client.py ./firmware.bin
+#
+# GATEWAY_MODE controls what happens after a mid-stream 413:
+#   drain (default) - read & discard the rest of the rejected body and reuse
+#                     the keep-alive connection;
+#   close           - send the receipt and close so the client reconnects.
+services:
+  upstream:
+    build: ./upstream
+    command:
+      # Reject once more than 64 KiB have been received.
+      - "--max-bytes"
+      - "65536"
+      - "--store-dir"
+      - "/data"
+    volumes:
+      - upstream-data:/data
+    ports:
+      - "8080:8080"
+
+  gateway:
+    build: ./gateway
+    depends_on:
+      - upstream
+    # --mode drain: read & discard the rest of a rejected body and reuse the
+    # keep-alive connection; change to "close" to answer and disconnect.
+    command:
+      - "--upstream-host"
+      - "upstream"
+      - "--upstream-port"
+      - "8080"
+      - "--mode"
+      - "drain"
+    ports:
+      - "8000:8000"
+
+volumes:
+  upstream-data:
