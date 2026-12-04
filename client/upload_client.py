@@ -9,6 +9,14 @@ Two ways of uploading
   gateway's rejection receipt; optionally resume sending the rest afterwards
   so the gateway can drain and reuse the keep-alive connection.
 
+``upload_file(..., expect_continue=True)`` / ``--expect-continue`` adds the
+``Expect: 100-continue`` handshake: only the request head is sent first and the
+body is written **only after the gateway's ``100 Continue``**. If the gateway
+answers with a final receipt instead (e.g. a pre-body ``413`` for an oversized
+declared length), no body byte is sent, the connection is dropped and the next
+upload reconnects and proceeds normally. Only the final receipt is returned to
+the caller; the ``100`` is consumed inside the client.
+
 Everything is implemented on raw sockets with the standard library so the
 "pause while waiting" behavior is fully under our control (high-level HTTP
 clients keep writing the body in the background and cannot pause on demand).
@@ -20,7 +28,7 @@ import argparse
 import json
 import socket
 from dataclasses import dataclass
-from typing import BinaryIO
+from typing import BinaryIO, Callable
 
 CRLF = b"\r\n"
 DEFAULT_GATEWAY_URL = "http://localhost:8000/upload"
@@ -39,6 +47,13 @@ class UploadResult:
     @property
     def ok(self) -> bool:
         return 200 <= self.status < 300
+
+
+@dataclass
+class _ParsedResponse:
+    status: int
+    reason: str
+    headers: dict[str, str]
 
 
 def _split_url(url: str) -> tuple[str, int, str]:
@@ -66,6 +81,10 @@ class FirmwareUploader:
         self.host, self.port, self.path = _split_url(gateway_url)
         self.timeout = timeout
         self._sock: socket.socket | None = None
+        # Bytes already received from the socket but not yet consumed (a
+        # single recv() may contain, say, "100 Continue" *and* the final
+        # receipt; nothing may be dropped between interim responses).
+        self._pending = b""
 
     # ------------------------------------------------------------- connection
     def connect(self) -> None:
@@ -80,6 +99,7 @@ class FirmwareUploader:
             with suppress_oserror():
                 self._sock.close()
             self._sock = None
+        self._pending = b""
 
     @property
     def connected(self) -> bool:
@@ -99,12 +119,53 @@ class FirmwareUploader:
         content_length: int,
         firmware_name: str = "firmware.bin",
         extra_headers: dict[str, str] | None = None,
+        expect_continue: bool = False,
+        on_continue: "Callable[[], None] | None" = None,
     ) -> UploadResult:
-        """Stream a complete firmware image and return the gateway receipt."""
+        """Stream a complete firmware image and return the gateway receipt.
+
+        With ``expect_continue=True`` only the request head (carrying
+        ``Expect: 100-continue``) is sent first. The body is written only after
+        the gateway answers ``100 Continue``. If the gateway instead answers
+        with a final receipt (e.g. a pre-body ``413`` because the declared
+        Content-Length exceeds the update station's limit), **no body byte is
+        sent**: the receipt is returned and the connection is dropped so the
+        next upload reconnects cleanly.
+
+        ``on_continue`` (optional) is called once the ``100 Continue`` was
+        received, purely for progress reporting; the 100 itself is never
+        returned to the caller.
+        """
         self.connect()
-        self._send_head(content_length, firmware_name, extra_headers)
+        self._send_head(
+            content_length, firmware_name, extra_headers, expect_continue
+        )
+        if expect_continue:
+            parsed = self._read_status_and_headers()
+            while 100 <= parsed.status < 200:
+                if parsed.status == 100:
+                    # Permission granted: now and only now send the body.
+                    if on_continue is not None:
+                        on_continue()
+                    self._send_exactly(fileobj, content_length)
+                    return self._read_final_response()
+                parsed = self._read_status_and_headers()
+            # Final receipt before any body byte: do not send the body.
+            result = self._finish_response(parsed)
+            # Drop this connection unconditionally: the request body was never
+            # sent, so the next request must start on a fresh connection.
+            self.close()
+            return result
         self._send_exactly(fileobj, content_length)
         return self._read_response()
+
+    def _read_final_response(self) -> UploadResult:
+        """Read past any remaining 1xx responses and return the final receipt."""
+        assert self._sock is not None
+        parsed = self._read_status_and_headers()
+        while 100 <= parsed.status < 200:
+            parsed = self._read_status_and_headers()
+        return self._finish_response(parsed)
 
     def upload_paused(
         self,
@@ -150,6 +211,7 @@ class FirmwareUploader:
         content_length: int,
         firmware_name: str,
         extra_headers: dict[str, str] | None,
+        expect_continue: bool = False,
     ) -> None:
         assert self._sock is not None
         lines = [
@@ -159,6 +221,8 @@ class FirmwareUploader:
             f"X-Firmware-Name: {firmware_name}",
             "Connection: keep-alive",
         ]
+        if expect_continue:
+            lines.append("Expect: 100-continue")
         for name, value in (extra_headers or {}).items():
             lines.append(f"{name}: {value}")
         head = ("\r\n".join(lines) + "\r\n\r\n").encode("latin1")
@@ -184,9 +248,26 @@ class FirmwareUploader:
 
     def _read_response(self) -> UploadResult:
         assert self._sock is not None
-        buf = self._read_until_headers_end()
-        head, _, rest = buf.partition(CRLF + CRLF)
-        status_line, *header_lines = head.split(CRLF)
+        parsed = self._read_status_and_headers()
+        while 100 <= parsed.status < 200:
+            # Informational responses (e.g. 100 Continue) are interim: keep
+            # reading until the final receipt arrives.
+            parsed = self._read_status_and_headers()
+        return self._finish_response(parsed)
+
+    def _read_status_and_headers(self) -> "_ParsedResponse":
+        assert self._sock is not None
+        while b"\r\n\r\n" not in self._pending:
+            chunk = self._sock.recv(4096)
+            if not chunk:
+                if self._pending:
+                    raise IOError(
+                        "connection closed in the middle of response headers"
+                    )
+                raise BrokenPipeError("gateway closed without answering")
+            self._pending += chunk
+        raw, _, self._pending = self._pending.partition(CRLF + CRLF)
+        status_line, *header_lines = raw.split(CRLF)
         _version, _, status_rest = status_line.decode("latin1").partition(" ")
         code_text, _, reason = status_rest.partition(" ")
         status = int(code_text)
@@ -194,38 +275,33 @@ class FirmwareUploader:
         for line in header_lines:
             name, _, value = line.decode("latin1").partition(":")
             headers[name.strip().lower()] = value.strip()
-
-        body_len = int(headers.get("content-length", "0"))
-        body = self._read_n(rest, body_len)
-        result = UploadResult(
-            status=status, reason=reason, headers=headers, body=body
+        return _ParsedResponse(
+            status=status, reason=reason, headers=headers
         )
-        if headers.get("connection", "").lower() == "close":
+
+    def _finish_response(self, parsed: "_ParsedResponse") -> UploadResult:
+        assert self._sock is not None
+        body_len = int(parsed.headers.get("content-length", "0"))
+        body = self._read_n(body_len)
+        result = UploadResult(
+            status=parsed.status, reason=parsed.reason,
+            headers=parsed.headers, body=body,
+        )
+        if parsed.headers.get("connection", "").lower() == "close":
             # Gateway told us to reconnect for the next request.
             self.close()
         return result
 
-    def _read_until_headers_end(self) -> bytes:
+    def _read_n(self, n: int) -> bytes:
         assert self._sock is not None
-        chunks: list[bytes] = []
-        while b"\r\n\r\n" not in b"".join(chunks):
-            chunk = self._sock.recv(4096)
-            if not chunk:
-                if chunks:
-                    raise IOError("connection closed in the middle of response headers")
-                raise BrokenPipeError("gateway closed without answering")
-            chunks.append(chunk)
-        return b"".join(chunks)
-
-    def _read_n(self, already: bytes, n: int) -> bytes:
-        assert self._sock is not None
-        data = bytearray(already[:n])
+        data = bytearray(self._pending[:n])
+        self._pending = self._pending[n:]
         while len(data) < n:
             chunk = self._sock.recv(min(64 * 1024, n - len(data)))
             if not chunk:
                 raise IOError("connection closed before full response body")
             data.extend(chunk)
-        return bytes(data[:n])
+        return bytes(data)
 
 
 class suppress_oserror:
@@ -248,6 +324,20 @@ def upload_file(
     size = os.path.getsize(path)
     with open(path, "rb") as fh, FirmwareUploader(gateway_url) as uploader:
         return uploader.upload_file(fh, size, name)
+
+
+def upload_file_expect(
+    path: str,
+    gateway_url: str = DEFAULT_GATEWAY_URL,
+    firmware_name: str | None = None,
+) -> UploadResult:
+    """Like :func:`upload_file`, but with the ``Expect: 100-continue`` handshake."""
+    import os
+
+    name = firmware_name or os.path.basename(path)
+    size = os.path.getsize(path)
+    with open(path, "rb") as fh, FirmwareUploader(gateway_url) as uploader:
+        return uploader.upload_file(fh, size, name, expect_continue=True)
 
 
 def _cli() -> None:
@@ -274,6 +364,17 @@ def _cli() -> None:
         help="after this request, upload another file on the (reused or "
         "reconnected) connection",
     )
+    parser.add_argument(
+        "--expect-continue",
+        action="store_true",
+        help="send the Expect: 100-continue handshake and wait for 100 before "
+        "sending the body; a pre-body 413 is reported without sending the body",
+    )
+    parser.add_argument(
+        "--then-expect-continue",
+        action="store_true",
+        help="with --then-upload: use Expect: 100-continue for the second upload",
+    )
     args = parser.parse_args()
 
     import os
@@ -292,17 +393,28 @@ def _cli() -> None:
                     resume=not args.no_resume,
                 )
             else:
-                result = uploader.upload_file(fh, size, name)
+                result = uploader.upload_file(
+                    fh, size, name, expect_continue=args.expect_continue,
+                    on_continue=_report_continue,
+                )
         _print_result("upload #1", result)
 
         if args.then_upload:
             name2 = os.path.basename(args.then_upload)
             size2 = os.path.getsize(args.then_upload)
             with open(args.then_upload, "rb") as fh:
-                result2 = uploader.upload_file(fh, size2, name2)
+                result2 = uploader.upload_file(
+                    fh, size2, name2,
+                    expect_continue=args.then_expect_continue,
+                    on_continue=_report_continue,
+                )
             _print_result("upload #2 (after rejection)", result2)
     finally:
         uploader.close()
+
+
+def _report_continue() -> None:
+    print("  gateway answered 100 Continue -- sending body now")
 
 
 def _print_result(label: str, result: UploadResult) -> None:

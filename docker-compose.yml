@@ -3,7 +3,12 @@
 #   docker compose up --build
 #
 # Then upload through the gateway at http://localhost:8000/upload:
-#   python client/upload_client.py ./firmware.bin
+#   python client/upload_client.py ./firmware.bin --expect-continue
+#
+# The gateway answers the client's "Expect: 100-continue" handshake itself,
+# using the same limit as the update station: it asks the station
+# (GET /health -> max_firmware_bytes) and caches the answer, or you can pin
+# it with --max-bytes on the gateway command. Keep the two in sync.
 #
 # GATEWAY_MODE controls what happens after a mid-stream 413:
 #   drain (default) - read & discard the rest of the rejected body and reuse
@@ -13,7 +18,8 @@ services:
   upstream:
     build: ./upstream
     command:
-      # Reject once more than 64 KiB have been received.
+      # Reject once more than 64 KiB have been received (and refuse any
+      # Expect upload that declares more than this before its body starts).
       - "--max-bytes"
       - "65536"
       - "--store-dir"
@@ -22,11 +28,19 @@ services:
       - upstream-data:/data
     ports:
       - "8080:8080"
+    healthcheck:
+      test:
+        - "CMD-SHELL"
+        - "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=2)\""
+      interval: 2s
+      timeout: 3s
+      retries: 15
 
   gateway:
     build: ./gateway
     depends_on:
-      - upstream
+      upstream:
+        condition: service_started
     # --mode drain: read & discard the rest of a rejected body and reuse the
     # keep-alive connection; change to "close" to answer and disconnect.
     command:
@@ -36,6 +50,10 @@ services:
       - "8080"
       - "--mode"
       - "drain"
+      # Optional: pin the limit instead of asking /health. Leave commented so
+      # the gateway mirrors the station's configured limit.
+      # - "--max-bytes"
+      # - "65536"
     ports:
       - "8000:8000"
 

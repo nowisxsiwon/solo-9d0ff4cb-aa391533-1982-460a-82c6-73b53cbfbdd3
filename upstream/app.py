@@ -26,6 +26,14 @@ from http import HTTPStatus
 
 logger = logging.getLogger("upstream")
 
+# After a mid-stream reject the sender may still have bytes in flight. Closing
+# a socket while unread data sits in its receive queue makes the kernel send an
+# RST, which can discard the 413 receipt the sender has not read yet. So the
+# upstream briefly drains what is still arriving (bounded - the client cannot
+# make this unbounded) before closing.
+REJECT_LINGER_TIMEOUT = 2.0
+REJECT_LINGER_MAX_BYTES = 4 * 1024 * 1024
+
 
 class UpstreamStats:
     def __init__(self) -> None:
@@ -212,11 +220,13 @@ class FirmwareUpstream:
                 "upstream: REJECT %s after %d/%d bytes (limit %d)",
                 name, received, length, self.max_bytes,
             )
-            # A mid-stream reject: tell the client and stop reading. The
-            # remaining request body is abandoned, so the connection closes.
+            # A mid-stream reject: tell the sender and stop reading. The
+            # remaining request body is abandoned; linger briefly first so
+            # closing does not reset the connection under the receipt.
             await self._send_json(
                 writer, HTTPStatus.REQUEST_ENTITY_TOO_LARGE, body, False
             )
+            await _linger_after_reject(reader, writer)
             return True
 
         async with self.stats.lock:
@@ -294,6 +304,33 @@ class FirmwareUpstream:
 def _version_keepalive(headers: dict[str, str]) -> bool:
     # Only HTTP/1.1 traffic is expected; treat missing as keep-alive.
     return headers.get("connection", "").lower() != "close"
+
+
+async def _linger_after_reject(
+    reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+) -> None:
+    """Discard in-flight body bytes for a short, bounded time before closing.
+
+    Closing a TCP socket with unread data in its receive queue triggers an RST
+    and may throw away the 413 receipt still in the sender's buffers. Draining
+    until the sender goes quiet (EOF, idle timeout, or byte cap) lets the
+    receipt be delivered. Bounded so a misbehaving sender cannot hold us.
+    """
+    deadline = asyncio.get_running_loop().time() + REJECT_LINGER_TIMEOUT
+    drained = 0
+    while drained < REJECT_LINGER_MAX_BYTES:
+        remaining_time = deadline - asyncio.get_running_loop().time()
+        if remaining_time <= 0:
+            break
+        try:
+            chunk = await asyncio.wait_for(reader.read(64 * 1024), remaining_time)
+        except (asyncio.TimeoutError, ConnectionError):
+            break
+        if not chunk:
+            break  # sender already stopped/closed
+        drained += len(chunk)
+    if drained:
+        logger.debug("upstream: lingered over %d bytes after reject", drained)
 
 
 async def amain() -> None:

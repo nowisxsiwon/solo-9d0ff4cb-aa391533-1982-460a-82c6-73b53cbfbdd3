@@ -18,6 +18,23 @@ still in flight**, typically with ``413 Payload Too Large``. The gateway then:
      b. reads and discards the rest of *this* request body and keeps the
         keep-alive connection open for the next request.
 
+Expect: 100-continue handshake
+------------------------------
+A client may send ``Expect: 100-continue`` and wait for permission before
+sending the body. The gateway answers the handshake itself, using the same
+``--max-bytes`` limit as the device update station (kept in sync via
+``GET /health``):
+
+* ``Content-Length`` already above the limit -> answer ``413`` with the reason
+  *before* any body byte arrives, then close (or drain, in drain mode) so the
+  client can retry without sending the body;
+* otherwise -> answer ``100 Continue`` first and then stream the body on to the
+  upstream as it arrives.
+
+Expect is never forwarded upstream: one handshake is answered once, by the
+gateway. Ordinary (non-Expect) uploads keep the original behavior, including
+mid-stream 413 responses.
+
 Only the Python standard library is used, so the container image needs no
 third-party packages.
 """
@@ -26,6 +43,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import logging
 from contextlib import suppress
 from dataclasses import dataclass
@@ -50,8 +68,13 @@ HOP_BY_HOP = frozenset(
 
 KEEPALIVE_IDLE_TIMEOUT = 60.0
 DRAIN_TIMEOUT = 10.0
+BODY_IDLE_TIMEOUT = 30.0
 UPSTREAM_RESPONSE_TIMEOUT = 30.0
 COPY_CHUNK = 64 * 1024
+# How long / how often the gateway asks the update station for its current
+# upload limit (GET /health -> max_firmware_bytes).
+LIMIT_LOOKUP_TIMEOUT = 2.0
+LIMIT_CACHE_TTL = 15.0
 
 
 class GatewayError(Exception):
@@ -77,6 +100,8 @@ class UploadGateway:
         upstream_port: int,
         drain: bool,
         drain_timeout: float = DRAIN_TIMEOUT,
+        max_bytes: int | None = None,
+        body_idle_timeout: float = BODY_IDLE_TIMEOUT,
     ) -> None:
         self.host = host
         self.port = port
@@ -87,6 +112,15 @@ class UploadGateway:
         # drain=False -> answer then close (client reconnects).
         self.drain = drain
         self.drain_timeout = drain_timeout
+        # A client that stalls mid-body (including right after a 100 Continue)
+        # is cut off instead of blocking a connection forever.
+        self.body_idle_timeout = body_idle_timeout
+        # Upload limit used to answer Expect: 100-continue. When not given
+        # explicitly it is asked from the update station (GET /health) and
+        # cached, so the two sides cannot drift apart.
+        self.max_bytes = max_bytes
+        self._max_bytes_override = max_bytes
+        self._limit_cache: tuple[float, int] | None = None
         self._server: asyncio.AbstractServer | None = None
 
     # ============================================================== accept
@@ -189,6 +223,16 @@ class UploadGateway:
                 HTTPStatus.BAD_REQUEST, "invalid Content-Length"
             ) from exc
 
+        expect_value = header_lc.get("expect")
+        if expect_value is not None and (
+            expect_value.strip().lower() != "100-continue"
+        ):
+            raise GatewayError(
+                HTTPStatus.EXPECTATION_FAILED,
+                "only Expect: 100-continue is supported",
+            )
+        expects_continue = expect_value is not None
+
         forwarded = [
             (name, value)
             for name, value in headers
@@ -199,13 +243,51 @@ class UploadGateway:
         # a mid-stream reject, and this keeps the framing trivial.
         forwarded.append(("Connection", "close"))
 
-        upstream_reader, upstream_writer = await asyncio.open_connection(
-            self.upstream_host, self.upstream_port
-        )
+        # ---- Expect: 100-continue: the gateway answers the handshake itself,
+        # using the same limit as the device update station. Expect is never
+        # forwarded, so the upstream cannot answer the handshake a second time.
+        if expects_continue:
+            limit = await self._upload_limit()
+            if limit is not None and content_length > limit:
+                logger.info(
+                    "gateway: pre-body 413 for %s: declared %d bytes > limit %d",
+                    target, content_length, limit,
+                )
+                await self._send_size_rejection(
+                    writer, content_length, limit
+                )
+                # Nothing of the body was invited. If a client ignored Expect
+                # and pushed bytes anyway, read a little off the socket so the
+                # close does not turn into a reset that could discard the
+                # receipt. Well-behaved clients send no body, so this returns
+                # immediately on EOF or after a short grace period.
+                with suppress(Exception):
+                    await asyncio.wait_for(
+                        reader.read(min(COPY_CHUNK, content_length)),
+                        timeout=0.5,
+                    )
+                return True
+            logger.info(
+                "gateway: answering 100 Continue for %s (%d bytes, limit %s)",
+                target, content_length, limit,
+            )
+
+        try:
+            upstream_reader, upstream_writer = await asyncio.open_connection(
+                self.upstream_host, self.upstream_port
+            )
+        except OSError as exc:
+            raise GatewayError(
+                HTTPStatus.BAD_GATEWAY,
+                "device update station unavailable",
+            ) from exc
         try:
             await self._write_request_head(
                 upstream_writer, method, target, forwarded
             )
+            if expects_continue:
+                # The upstream side is reachable; now invite the body.
+                await self._send_continue(writer)
             return await self._pump_and_relay(
                 client_reader=reader,
                 client_writer=writer,
@@ -264,7 +346,10 @@ class UploadGateway:
             remaining = content_length
             try:
                 while remaining > 0:
-                    chunk = await client_reader.read(min(COPY_CHUNK, remaining))
+                    chunk = await asyncio.wait_for(
+                        client_reader.read(min(COPY_CHUNK, remaining)),
+                        timeout=self.body_idle_timeout,
+                    )
                     if not chunk:
                         raise GatewayError(
                             HTTPStatus.BAD_REQUEST,
@@ -429,6 +514,97 @@ class UploadGateway:
         return False
 
     # ============================================================== helpers
+    async def _upload_limit(self) -> int | None:
+        """Current upload limit of the device update station.
+
+        Asked from ``GET /health`` (``max_firmware_bytes``) and cached briefly,
+        so the handshake uses exactly the same limit as the upstream. Returns
+        ``None`` when the station cannot be asked; the gateway then still
+        invites the body and lets the station reject it mid-stream.
+        """
+        if self._max_bytes_override is not None:
+            return self._max_bytes_override
+        now = asyncio.get_running_loop().time()
+        if self._limit_cache is not None:
+            cached_at, cached = self._limit_cache
+            if now - cached_at < LIMIT_CACHE_TTL:
+                return cached
+        try:
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_connection(
+                    self.upstream_host, self.upstream_port
+                ),
+                timeout=LIMIT_LOOKUP_TIMEOUT,
+            )
+        except (OSError, asyncio.TimeoutError) as exc:
+            logger.warning("gateway: cannot ask upstream limit: %r", exc)
+            return None
+        try:
+            writer.write(
+                b"GET /health HTTP/1.1\r\n"
+                b"Host: " + self.upstream_host.encode("latin1") + b"\r\n"
+                b"Connection: close\r\n\r\n"
+            )
+            await writer.drain()
+            raw = await asyncio.wait_for(
+                reader.readuntil(b"\r\n\r\n"), timeout=LIMIT_LOOKUP_TIMEOUT
+            )
+            headers_lc: dict[str, str] = {}
+            for line in raw.split(b"\r\n")[1:]:
+                name, _, value = line.decode("latin1").partition(":")
+                if name:
+                    headers_lc[name.strip().lower()] = value.strip()
+            n = int(headers_lc.get("content-length", "0"))
+            body = await asyncio.wait_for(
+                reader.readexactly(n), timeout=LIMIT_LOOKUP_TIMEOUT
+            )
+            limit = int(json.loads(body)["max_firmware_bytes"])
+        except (OSError, ValueError, KeyError, asyncio.TimeoutError,
+                asyncio.IncompleteReadError, asyncio.LimitOverrunError) as exc:
+            logger.warning("gateway: bad upstream /health answer: %r", exc)
+            return None
+        finally:
+            with suppress(Exception):
+                writer.close()
+            with suppress(Exception):
+                await writer.wait_closed()
+        # The upstream rejects *above* the limit; mirror that comparison.
+        self._limit_cache = (now, limit)
+        logger.info("gateway: upstream upload limit is %d bytes", limit)
+        return limit
+
+    async def _send_continue(self, writer: asyncio.StreamWriter) -> None:
+        writer.write(b"HTTP/1.1 100 Continue\r\n\r\n")
+        await writer.drain()
+
+    async def _send_size_rejection(
+        self,
+        writer: asyncio.StreamWriter,
+        content_length: int,
+        limit: int,
+    ) -> None:
+        """Pre-body 413 for an Expect upload whose declared size is too large."""
+        body = json.dumps(
+            {
+                "error": "firmware image too large",
+                "reason": f"declared {content_length} bytes, limit is "
+                f"{limit} bytes",
+                "limit_bytes": limit,
+                "received_bytes": 0,
+                "rejected_before_body": True,
+            }
+        ).encode()
+        head = (
+            f"HTTP/1.1 {HTTPStatus.REQUEST_ENTITY_TOO_LARGE.value} "
+            f"{HTTPStatus.REQUEST_ENTITY_TOO_LARGE.phrase}\r\n"
+            f"Content-Type: application/json\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            f"Connection: close\r\n"
+            f"Via: 1.1 firmware-upload-gateway\r\n\r\n"
+        ).encode()
+        writer.write(head + body)
+        await writer.drain()
+
     async def _write_request_head(
         self,
         upstream_writer: asyncio.StreamWriter,
@@ -555,6 +731,19 @@ async def amain() -> None:
     )
     parser.add_argument("--drain-timeout", type=float, default=DRAIN_TIMEOUT)
     parser.add_argument(
+        "--max-bytes",
+        type=int,
+        default=None,
+        help="upload limit for answering Expect: 100-continue; default: ask "
+        "the upstream (GET /health -> max_firmware_bytes)",
+    )
+    parser.add_argument(
+        "--body-idle-timeout",
+        type=float,
+        default=BODY_IDLE_TIMEOUT,
+        help="seconds a client may stall mid-body before the request is aborted",
+    )
+    parser.add_argument(
         "--log-level", default="INFO", choices=("DEBUG", "INFO", "WARNING")
     )
     args = parser.parse_args()
@@ -570,6 +759,8 @@ async def amain() -> None:
         upstream_port=args.upstream_port,
         drain=(args.mode == "drain"),
         drain_timeout=args.drain_timeout,
+        max_bytes=args.max_bytes,
+        body_idle_timeout=args.body_idle_timeout,
     )
     await gateway.start()
     await gateway.serve_forever()
